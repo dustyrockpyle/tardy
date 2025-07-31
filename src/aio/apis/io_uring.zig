@@ -850,7 +850,7 @@ pub const AsyncIoUring = struct {
     pub fn to_async(self: *AsyncIoUring) Async {
         return Async{
             .runner = self,
-            .features = AsyncFeatures.all(),
+            .features = AsyncFeatures.all_except(.{ .sendto, .recvfrom }),
             .vtable = .{
                 .queue_job = queue_job,
                 .deinit = deinit,

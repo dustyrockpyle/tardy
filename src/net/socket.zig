@@ -233,6 +233,37 @@ pub const Socket = struct {
         }
     }
 
+    pub fn recvfrom(self: Socket, rt: *Runtime, addr: *std.net.Address, buffer: []u8) !usize {
+        if (rt.aio.features.has_capability(.recvfrom)) {
+            try rt.scheduler.io_await(.{
+                .recvfrom = .{
+                    .socket = self.handle,
+                    .addr = addr,
+                    .buffer = buffer,
+                },
+            });
+
+            const index = rt.current_task.?;
+            const task = rt.scheduler.tasks.get(index);
+            return try task.result.recv.unwrap();
+        } else {
+            const count: usize = blk: while (true) {
+                const flags: u32 = 0x00400; // std.posix.MSG.DONTWAIT;
+                var addr_len: u32 = 28;
+                break :blk std.posix.recvfrom(self.handle, buffer, flags, &addr.any, &addr_len) catch |e| return switch (e) {
+                    std.posix.RecvFromError.WouldBlock => {
+                        Frame.yield();
+                        continue;
+                    },
+                    else => RecvError.Unexpected,
+                };
+            };
+
+            if (count == 0) return RecvError.Closed;
+            return count;
+        }
+    }
+
     pub fn recv_all(self: Socket, rt: *Runtime, buffer: []u8) !usize {
         var length: usize = 0;
 
@@ -274,6 +305,123 @@ pub const Socket = struct {
                 };
             };
 
+            return count;
+        }
+    }
+
+    pub fn sendto(self: Socket, addr: std.net.Address, rt: *Runtime, buffer: []const u8) !usize {
+        if (rt.aio.features.has_capability(.sendto)) {
+            try rt.scheduler.io_await(.{
+                .sendto = .{
+                    .socket = self.handle,
+                    .addr = addr,
+                    .buffer = buffer,
+                },
+            });
+
+            const index = rt.current_task.?;
+            const task = rt.scheduler.tasks.get(index);
+            return try task.result.send.unwrap();
+        } else {
+            const count: usize = blk: while (true) {
+                const flags: u32 = 0x00400; // std.posix.MSG.DONTWAIT;
+                const addr_len: u32 = if (addr.in6.ip.family == std.posix.AF.INET) 16 else 28;
+                break :blk std.posix.sendto(self.handle, buffer, flags, addr.any, addr_len) catch |e| return switch (e) {
+                    std.posix.SendError.WouldBlock => {
+                        Frame.yield();
+                        continue;
+                    },
+                    std.posix.SendError.ConnectionResetByPeer,
+                    std.posix.SendError.BrokenPipe,
+                    => SendError.Closed,
+                    else => SendError.Unexpected,
+                };
+            };
+
+            return count;
+        }
+    }
+
+    pub fn sendmsg(self: Socket, rt: *Runtime, addr: std.net.Address, buffer: []const u8) !usize {
+        if (rt.aio.features.has_capability(.sendmsg)) {
+            try rt.scheduler.io_await(.{
+                .sendmsg = .{
+                    .socket = self.handle,
+                    .addr = addr,
+                    .buffer = buffer,
+                },
+            });
+
+            const index = rt.current_task.?;
+            const task = rt.scheduler.tasks.get(index);
+            return try task.result.send.unwrap();
+        } else {
+            const count: usize = blk: while (true) {
+                var iov = [_]std.posix.iovec_const{
+                    .{
+                        .base = buffer.ptr,
+                        .len = buffer.len,
+                    },
+                };
+                var msg = std.posix.msghdr_const{
+                    .name = @constCast(&addr.any),
+                    .namelen = addr.getOsSockLen(),
+                    .iov = &iov,
+                    .iovlen = 1,
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                };
+                const flags: u32 = 0x00400; // std.posix.MSG.DONTWAIT;
+                break :blk std.posix.sendmsg(self.handle, &msg, flags) catch |e| return switch (e) {
+                    std.posix.SendMsgError.WouldBlock => {
+                        Frame.yield();
+                        continue;
+                    },
+                    std.posix.SendMsgError.ConnectionResetByPeer,
+                    std.posix.SendMsgError.BrokenPipe,
+                    => SendError.Closed,
+                    else => SendError.Unexpected,
+                };
+            };
+
+            return count;
+        }
+    }
+
+    pub fn recvmsg(self: Socket, rt: *Runtime, addr: *std.net.Address, buffer: []u8) !usize {
+        if (rt.aio.features.has_capability(.recvmsg)) {
+            try rt.scheduler.io_await(.{
+                .recvmsg = .{
+                    .socket = self.handle,
+                    .addr = addr,
+                    .buffer = buffer,
+                },
+            });
+
+            const index = rt.current_task.?;
+            const task = rt.scheduler.tasks.get(index);
+            return try task.result.recv.unwrap();
+        } else {
+            const count: usize = blk: while (true) {
+                var addr_len: u32 = 28;
+                break :blk std.posix.recvfrom(
+                    self.handle,
+                    buffer,
+                    0x0040,
+                    &addr.any,
+                    &addr_len,
+                ) catch |e| return switch (e) {
+                    std.posix.RecvFromError.WouldBlock => {
+                        Frame.yield();
+                        continue;
+                    },
+                    std.posix.RecvFromError.ConnectionResetByPeer => RecvError.Closed,
+                    else => RecvError.Unexpected,
+                };
+            };
+
+            if (count == 0) return RecvError.Closed;
             return count;
         }
     }

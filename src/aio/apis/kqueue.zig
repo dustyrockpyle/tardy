@@ -97,7 +97,7 @@ pub const AsyncKqueue = struct {
             .connect => |inner| queue_connect(kqueue, task, inner.socket, inner.addr, inner.kind),
             .recv => |inner| queue_recv(kqueue, task, inner.socket, inner.buffer),
             .send => |inner| queue_send(kqueue, task, inner.socket, inner.buffer),
-            .open, .delete, .mkdir, .stat, .read, .write, .close => unreachable,
+            .open, .delete, .mkdir, .stat, .read, .write, .close, .sendto, .recvfrom => unreachable,
         }) catch |e| if (e == error.ChangeQueueFull) {
             try submit(runner);
             try queue_job(runner, task, job);

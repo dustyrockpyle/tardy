@@ -112,6 +112,8 @@ const AsyncOp = enum(u16) {
     connect = 1 << 9,
     recv = 1 << 10,
     send = 1 << 11,
+    sendto = 1 << 12,
+    recvfrom = 1 << 13,
 };
 
 pub const AsyncFeatures = struct {
@@ -131,6 +133,12 @@ pub const AsyncFeatures = struct {
         };
 
         return .{ .bitmask = mask };
+    }
+
+    pub fn all_except(features: []const AsyncOp) AsyncFeatures {
+        const all_features = AsyncFeatures.all();
+        const except = AsyncFeatures.init(features);
+        return .{ .bitmask = all_features.bitmask & ~except.bitmask };
     }
 
     pub fn has_capability(self: AsyncFeatures, op: AsyncOp) bool {
@@ -180,6 +188,16 @@ pub const AsyncSubmission = union(AsyncOp) {
     send: struct {
         socket: std.posix.socket_t,
         buffer: []const u8,
+    },
+    sendto: struct {
+        socket: std.posix.socket_t,
+        addr: std.net.Address,
+        buffer: []const u8,
+    },
+    recvfrom: struct {
+        socket: std.posix.socket_t,
+        addr: *std.net.Address,
+        buffer: []u8,
     },
 };
 
