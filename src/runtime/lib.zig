@@ -91,7 +91,16 @@ pub const Runtime = struct {
         comptime frame_fn: anytype,
         stack_size: usize,
     ) !void {
-        try self.scheduler.spawn(frame_ctx, frame_fn, stack_size);
+        _ = try self.scheduler.spawn(frame_ctx, frame_fn, stack_size);
+    }
+
+    pub fn spawn_get_task(
+        self: *Runtime,
+        frame_ctx: anytype,
+        comptime frame_fn: anytype,
+        stack_size: usize,
+    ) !*Task {
+        return try self.scheduler.spawn(frame_ctx, frame_fn, stack_size);
     }
 
     fn run_task(self: *Runtime, task: *Task) !void {
@@ -156,6 +165,7 @@ pub const Runtime = struct {
                         try self.scheduler.set_runnable(index);
                     },
                     .wait_for_io => continue,
+                    // Should add a .cancelled_io task state here.
                     .dead => unreachable,
                 }
             }

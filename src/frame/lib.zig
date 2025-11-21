@@ -22,6 +22,12 @@ fn EntryFn(args: anytype, comptime func: anytype) FrameEntryFn {
             //const args_ptr: *align(1) Args = @ptrFromInt(@intFromPtr(frame) - @sizeOf(Args));
             const args_ptr: *Args = @ptrFromInt(@intFromPtr(frame) - @sizeOf(Args));
             @call(.auto, func, args_ptr.*) catch |e| {
+                if (e == error.Cancelled) {
+                    log.warn("frame cancelled", .{});
+                    frame.status = .done;
+                    Frame.yield();
+                    unreachable;
+                }
                 log.warn("frame failed | {any}", .{e});
                 frame.status = .errored;
                 Frame.yield();
@@ -43,6 +49,7 @@ pub const Frame = extern struct {
         in_progress,
         done,
         errored,
+        cancelled,
     };
 
     /// The previous SP.

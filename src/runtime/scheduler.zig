@@ -67,6 +67,7 @@ pub const Scheduler = struct {
         self.runnable -= 1;
 
         Frame.yield();
+        if (task.is_cancelled()) return error.Cancelled;
     }
 
     // NOTE: This can spuriously trigger a Task later in the Run Loop.
@@ -88,9 +89,10 @@ pub const Scheduler = struct {
         // Queue the related I/O job.
         try rt.aio.queue_job(index, job);
         Frame.yield();
+        if (task.is_cancelled()) return error.Cancelled;
     }
 
-    pub fn spawn(self: *Scheduler, frame_ctx: anytype, comptime frame_fn: anytype, stack_size: usize) !void {
+    pub fn spawn(self: *Scheduler, frame_ctx: anytype, comptime frame_fn: anytype, stack_size: usize) !*Task {
         const index = blk: {
             if (self.released.pop()) |index| {
                 break :blk self.tasks.borrow_assume_unset(index);
@@ -105,6 +107,7 @@ pub const Scheduler = struct {
         const item_ptr = self.tasks.get_ptr(index);
         item_ptr.* = item;
         try self.set_runnable(index);
+        return item_ptr;
     }
 
     pub fn release(self: *Scheduler, index: usize) !void {

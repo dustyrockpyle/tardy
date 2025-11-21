@@ -25,4 +25,12 @@ pub const Task = struct {
     index: usize,
     // 8 bytes
     frame: *Frame,
+
+    pub fn cancel(self: *Task) void {
+        self.frame.status = .cancelled;
+    }
+
+    pub fn is_cancelled(self: *const Task) bool {
+        return self.frame.status == .cancelled;
+    }
 };
