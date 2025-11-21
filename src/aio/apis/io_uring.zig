@@ -195,6 +195,9 @@ pub const AsyncIoUring = struct {
             .connect => |inner| queue_connect(uring, task, inner.socket, inner.addr, inner.kind),
             .recv => |inner| queue_recv(uring, task, inner.socket, inner.buffer),
             .send => |inner| queue_send(uring, task, inner.socket, inner.buffer),
+            .sendmsg => |inner| queue_sendmsg(uring, task, inner.socket, inner.addr, inner.buffer),
+            .recvmsg => |inner| queue_recvmsg(uring, task, inner.socket, inner.addr, inner.buffer),
+            .sendto, .recvfrom => unreachable,
         }) catch |e| if (e == error.SubmissionQueueFull) {
             try submit(runner);
             try queue_job(runner, task, job);
@@ -484,6 +487,98 @@ pub const AsyncIoUring = struct {
         _ = try self.inner.send(index, socket, buffer, 0);
     }
 
+    fn queue_recvmsg(self: *AsyncIoUring, task: usize, socket: std.posix.socket_t, addr: *std.net.Address, buffer: []u8) !void {
+        const index = try self.jobs.borrow_hint(task);
+        errdefer self.jobs.release(index);
+
+        // Prepare msghdr for recvmsg
+        const msghdr = try self.allocator.create(std.posix.msghdr);
+        errdefer self.allocator.destroy(msghdr);
+
+        const iov = try self.allocator.create(std.posix.iovec);
+        errdefer self.allocator.destroy(iov);
+
+        iov.* = .{
+            .base = buffer.ptr,
+            .len = buffer.len,
+        };
+
+        msghdr.* = .{
+            .name = @ptrCast(&addr.any),
+            .namelen = @sizeOf(std.net.Address),
+            .iov = @ptrCast(iov),
+            .iovlen = 1,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+
+        const item = self.jobs.get_ptr(index);
+        item.job = .{
+            .index = index,
+            .type = .{
+                .recvmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = msghdr,
+                },
+            },
+            .task = task,
+        };
+
+        _ = try self.inner.recvmsg(index, socket, msghdr, 0);
+    }
+
+    fn queue_sendmsg(self: *AsyncIoUring, task: usize, socket: std.posix.socket_t, addr: std.net.Address, buffer: []const u8) !void {
+        const index = try self.jobs.borrow_hint(task);
+        errdefer self.jobs.release(index);
+
+        // Prepare msghdr for sendmsg
+        const msghdr = try self.allocator.create(std.posix.msghdr_const);
+        errdefer self.allocator.destroy(msghdr);
+
+        const iov = try self.allocator.create(std.posix.iovec_const);
+        errdefer self.allocator.destroy(iov);
+
+        const addr_copy = try self.allocator.create(std.net.Address);
+        errdefer self.allocator.destroy(addr_copy);
+        addr_copy.* = addr;
+
+        iov.* = .{
+            .base = buffer.ptr,
+            .len = buffer.len,
+        };
+
+        msghdr.* = .{
+            .name = @ptrCast(&addr_copy.any),
+            .namelen = addr.getOsSockLen(),
+            .iov = @ptrCast(iov),
+            .iovlen = 1,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+
+        const item = self.jobs.get_ptr(index);
+        item.job = .{
+            .index = index,
+            .type = .{
+                .sendmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = msghdr,
+                },
+            },
+            .task = task,
+        };
+
+        _ = try self.inner.sendmsg(index, socket, msghdr, 0);
+    }
+
+    // TODO: Need a queue_sendmsg that fires and forgets, i.e, cleans up the message data after send.
+
     inline fn queue_wake(self: *AsyncIoUring) !void {
         if (self.wake_event_fd == Cross.fd.INVALID_FD) return;
 
@@ -662,6 +757,69 @@ pub const AsyncIoUring = struct {
 
                         break :blk .{ .send = result };
                     },
+                    .sendmsg => |inner| {
+                        // Clean up allocated memory
+                        if (inner.msghdr) |msghdr_ptr| {
+                            const msghdr: *std.posix.msghdr_const = @ptrCast(@alignCast(msghdr_ptr));
+                            uring.allocator.destroy(&msghdr.iov[0]);
+                            if (msghdr.name) |name| {
+                                uring.allocator.destroy(name);
+                            }
+                            uring.allocator.destroy(msghdr);
+                        }
+
+                        if (cqe.res >= 0) break :blk .{ .send = .{ .actual = @intCast(cqe.res) } };
+
+                        const result: SendResult = result: {
+                            const e: LinuxError = @enumFromInt(-cqe.res);
+                            break :result switch (e) {
+                                LinuxError.ACCES => .{ .err = SendError.AccessDenied },
+                                LinuxError.AGAIN => .{ .err = SendError.WouldBlock },
+                                LinuxError.ALREADY => .{ .err = SendError.OpenInProgress },
+                                LinuxError.BADF => .{ .err = SendError.InvalidFd },
+                                LinuxError.CONNRESET, LinuxError.PIPE => .{ .err = SendError.Closed },
+                                LinuxError.DESTADDRREQ => .{ .err = SendError.NoDestinationAddress },
+                                LinuxError.FAULT => .{ .err = SendError.InvalidAddress },
+                                LinuxError.INVAL => .{ .err = SendError.InvalidArguments },
+                                LinuxError.ISCONN => .{ .err = SendError.AlreadyConnected },
+                                LinuxError.MSGSIZE => .{ .err = SendError.InvalidSize },
+                                LinuxError.NOBUFS, LinuxError.NOMEM => .{ .err = SendError.OutOfMemory },
+                                LinuxError.NOTCONN => .{ .err = SendError.NotConnected },
+                                LinuxError.OPNOTSUPP => .{ .err = SendError.OperationNotSupported },
+                                else => .{ .err = SendError.Unexpected },
+                            };
+                        };
+
+                        break :blk .{ .send = result };
+                    },
+                    .recvmsg => |inner| {
+                        // Clean up allocated memory
+                        if (inner.msghdr) |msghdr_ptr| {
+                            const msghdr: *std.posix.msghdr = @ptrCast(@alignCast(msghdr_ptr));
+                            uring.allocator.destroy(&msghdr.iov[0]);
+                            uring.allocator.destroy(msghdr);
+                        }
+
+                        if (cqe.res > 0) break :blk .{ .recv = .{ .actual = @intCast(cqe.res) } };
+                        if (cqe.res == 0) break :blk .{ .recv = .{ .err = RecvError.Closed } };
+
+                        const result: RecvResult = result: {
+                            const e: LinuxError = @enumFromInt(-cqe.res);
+                            break :result switch (e) {
+                                LinuxError.AGAIN => .{ .err = RecvError.WouldBlock },
+                                LinuxError.BADF => .{ .err = RecvError.InvalidFd },
+                                LinuxError.CONNRESET => .{ .err = RecvError.Closed },
+                                LinuxError.INVAL => .{ .err = RecvError.InvalidArguments },
+                                LinuxError.NOMEM => .{ .err = RecvError.OutOfMemory },
+                                LinuxError.NOTCONN => .{ .err = RecvError.NotConnected },
+                                LinuxError.NOTSOCK => .{ .err = RecvError.NotASocket },
+                                else => .{ .err = RecvError.Unexpected },
+                            };
+                        };
+
+                        break :blk .{ .recv = result };
+                    },
+                    .sendto, .recvfrom => unreachable,
                     .mkdir => {
                         if (cqe.res == 0) break :blk .{ .mkdir = .{ .actual = {} } };
 
@@ -850,7 +1008,7 @@ pub const AsyncIoUring = struct {
     pub fn to_async(self: *AsyncIoUring) Async {
         return Async{
             .runner = self,
-            .features = AsyncFeatures.all_except(.{ .sendto, .recvfrom }),
+            .features = AsyncFeatures.all(),
             .vtable = .{
                 .queue_job = queue_job,
                 .deinit = deinit,

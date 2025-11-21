@@ -125,7 +125,9 @@ pub const AsyncPoll = struct {
             .connect => |inner| queue_connect(poll, task, inner.socket, inner.addr, inner.kind),
             .recv => |inner| queue_recv(poll, task, inner.socket, inner.buffer),
             .send => |inner| queue_send(poll, task, inner.socket, inner.buffer),
-            .open, .delete, .mkdir, .stat, .read, .write, .close => unreachable,
+            .sendmsg => |inner| queue_sendmsg(poll, task, inner.socket, inner.addr, inner.buffer),
+            .recvmsg => |inner| queue_recvmsg(poll, task, inner.socket, inner.addr, inner.buffer),
+            .open, .delete, .mkdir, .stat, .read, .write, .close, .sendto, .recvfrom => unreachable,
         };
     }
 
@@ -211,6 +213,38 @@ pub const AsyncPoll = struct {
                 .send = .{
                     .socket = socket,
                     .buffer = buffer,
+                },
+            },
+            .task = task,
+        });
+    }
+
+    fn queue_sendmsg(self: *AsyncPoll, task: usize, socket: std.posix.socket_t, addr: std.net.Address, buffer: []const u8) !void {
+        try self.fd_list.append(.{ .fd = socket, .events = std.posix.POLL.OUT, .revents = 0 });
+        try self.fd_job_map.put(socket, .{
+            .index = 0,
+            .type = .{
+                .sendmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = null,
+                },
+            },
+            .task = task,
+        });
+    }
+
+    fn queue_recvmsg(self: *AsyncPoll, task: usize, socket: std.posix.socket_t, addr: *std.net.Address, buffer: []u8) !void {
+        try self.fd_list.append(.{ .fd = socket, .events = std.posix.POLL.IN, .revents = 0 });
+        try self.fd_job_map.put(socket, .{
+            .index = 0,
+            .type = .{
+                .recvmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = null,
                 },
             },
             .task = task,
@@ -385,6 +419,79 @@ pub const AsyncPoll = struct {
 
                             break :result .{ .send = .{ .actual = count } };
                         },
+                        .sendmsg => |inner| {
+                            if (pfd.revents & std.posix.POLL.HUP != 0) break :result .{
+                                .send = .{ .err = SendError.Closed },
+                            };
+
+                            assert(pfd.revents & std.posix.POLL.OUT != 0);
+
+                            var iov = [_]std.posix.iovec_const{
+                                .{
+                                    .base = inner.buffer.ptr,
+                                    .len = inner.buffer.len,
+                                },
+                            };
+                            var msg = std.posix.msghdr_const{
+                                .name = @constCast(&inner.addr.any),
+                                .namelen = inner.addr.getOsSockLen(),
+                                .iov = &iov,
+                                .iovlen = 1,
+                                .control = null,
+                                .controllen = 0,
+                                .flags = 0,
+                            };
+
+                            const count = std.posix.sendmsg(inner.socket, &msg, 0) catch |e| {
+                                log.err("sendmsg failed with {}", .{e});
+                                const err = switch (e) {
+                                    std.posix.SendMsgError.WouldBlock => {
+                                        log.debug("sendmsg wouldblock - not removing", .{});
+                                        remove = false;
+                                        continue;
+                                    },
+                                    std.posix.SendMsgError.ConnectionResetByPeer,
+                                    std.posix.SendMsgError.BrokenPipe,
+                                    => SendError.Closed,
+                                    else => SendError.Unexpected,
+                                };
+
+                                break :result .{ .send = .{ .err = err } };
+                            };
+
+                            break :result .{ .send = .{ .actual = count } };
+                        },
+                        .recvmsg => |inner| {
+                            if (pfd.revents & std.posix.POLL.HUP != 0) break :result .{
+                                .recv = .{ .err = RecvError.Closed },
+                            };
+
+                            assert(pfd.revents & std.posix.POLL.IN != 0 or pfd.revents & std.posix.POLL.RDNORM != 0);
+
+                            var addr_len: u32 = 28;
+                            const count = std.posix.recvfrom(
+                                inner.socket,
+                                inner.buffer,
+                                0x0040,
+                                &inner.addr.any,
+                                &addr_len,
+                            ) catch |e| {
+                                const err = switch (e) {
+                                    std.posix.RecvFromError.WouldBlock => {
+                                        log.debug("recvmsg wouldblock - not removing", .{});
+                                        remove = false;
+                                        continue;
+                                    },
+                                    std.posix.RecvFromError.ConnectionResetByPeer => RecvError.Closed,
+                                    else => RecvError.Unexpected,
+                                };
+
+                                break :result .{ .recv = .{ .err = err } };
+                            };
+
+                            if (count == 0) break :result .{ .recv = .{ .err = RecvError.Closed } };
+                            break :result .{ .recv = .{ .actual = count } };
+                        },
                         .timer,
                         .open,
                         .delete,
@@ -393,6 +500,8 @@ pub const AsyncPoll = struct {
                         .read,
                         .write,
                         .close,
+                        .sendto,
+                        .recvfrom,
                         => unreachable,
                     }
                 };
@@ -414,6 +523,8 @@ pub const AsyncPoll = struct {
                 .connect,
                 .recv,
                 .send,
+                .sendmsg,
+                .recvmsg,
             }),
             .vtable = .{
                 .queue_job = queue_job,

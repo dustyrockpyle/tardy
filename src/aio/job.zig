@@ -20,6 +20,10 @@ pub const Job = struct {
         connect: ConnectJob,
         send: SendJob,
         recv: RecvJob,
+        sendto: SendToJob,
+        recvfrom: RecvFromJob,
+        sendmsg: SendMsgJob,
+        recvmsg: RecvMsgJob,
     },
 
     index: usize = 0,
@@ -81,4 +85,30 @@ const SendJob = struct {
 const RecvJob = struct {
     socket: std.posix.socket_t,
     buffer: []u8,
+};
+
+const SendToJob = struct {
+    socket: std.posix.socket_t,
+    addr: std.net.Address,
+    buffer: []const u8,
+};
+
+const RecvFromJob = struct {
+    socket: std.posix.socket_t,
+    addr: *std.net.Address,
+    buffer: []u8,
+};
+
+const SendMsgJob = struct {
+    socket: std.posix.socket_t,
+    addr: std.net.Address,
+    buffer: []const u8,
+    msghdr: ?*anyopaque = null,
+};
+
+const RecvMsgJob = struct {
+    socket: std.posix.socket_t,
+    addr: *std.net.Address,
+    buffer: []u8,
+    msghdr: ?*anyopaque = null,
 };

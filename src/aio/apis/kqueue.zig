@@ -97,6 +97,8 @@ pub const AsyncKqueue = struct {
             .connect => |inner| queue_connect(kqueue, task, inner.socket, inner.addr, inner.kind),
             .recv => |inner| queue_recv(kqueue, task, inner.socket, inner.buffer),
             .send => |inner| queue_send(kqueue, task, inner.socket, inner.buffer),
+            .sendmsg => |inner| queue_sendmsg(kqueue, task, inner.socket, inner.addr, inner.buffer),
+            .recvmsg => |inner| queue_recvmsg(kqueue, task, inner.socket, inner.addr, inner.buffer),
             .open, .delete, .mkdir, .stat, .read, .write, .close, .sendto, .recvfrom => unreachable,
         }) catch |e| if (e == error.ChangeQueueFull) {
             try submit(runner);
@@ -275,6 +277,82 @@ pub const AsyncKqueue = struct {
             event.* = .{
                 .ident = @intCast(socket),
                 .filter = std.posix.system.EVFILT.WRITE,
+                .flags = std.posix.system.EV.ADD | std.posix.system.EV.ONESHOT,
+                .fflags = 0,
+                .data = 0,
+                .udata = index,
+            };
+        } else return error.ChangeQueueFull;
+    }
+
+    fn queue_sendmsg(
+        self: *AsyncKqueue,
+        task: usize,
+        socket: std.posix.socket_t,
+        addr: std.net.Address,
+        buffer: []const u8,
+    ) !void {
+        const index = try self.jobs.borrow_hint(task);
+        errdefer self.jobs.release(index);
+        const item = self.jobs.get_ptr(index);
+        item.* = .{
+            .index = index,
+            .type = .{
+                .sendmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = null,
+                },
+            },
+            .task = task,
+        };
+
+        if (self.change_count < self.changes.len) {
+            const event = &self.changes[self.change_count];
+            self.change_count += 1;
+
+            event.* = .{
+                .ident = @intCast(socket),
+                .filter = std.posix.system.EVFILT.WRITE,
+                .flags = std.posix.system.EV.ADD | std.posix.system.EV.ONESHOT,
+                .fflags = 0,
+                .data = 0,
+                .udata = index,
+            };
+        } else return error.ChangeQueueFull;
+    }
+
+    fn queue_recvmsg(
+        self: *AsyncKqueue,
+        task: usize,
+        socket: std.posix.socket_t,
+        addr: *std.net.Address,
+        buffer: []u8,
+    ) !void {
+        const index = try self.jobs.borrow_hint(task);
+        errdefer self.jobs.release(index);
+        const item = self.jobs.get_ptr(index);
+        item.* = .{
+            .index = index,
+            .type = .{
+                .recvmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = null,
+                },
+            },
+            .task = task,
+        };
+
+        if (self.change_count < self.changes.len) {
+            const event = &self.changes[self.change_count];
+            self.change_count += 1;
+
+            event.* = .{
+                .ident = @intCast(socket),
+                .filter = std.posix.system.EVFILT.READ,
                 .flags = std.posix.system.EV.ADD | std.posix.system.EV.ONESHOT,
                 .fflags = 0,
                 .data = 0,
@@ -481,6 +559,95 @@ pub const AsyncKqueue = struct {
 
                             break :blk .{ .send = result };
                         },
+                        .sendmsg => |inner| {
+                            assert(event.filter == std.posix.system.EVFILT.WRITE);
+
+                            var iov = [_]std.posix.iovec_const{
+                                .{
+                                    .base = inner.buffer.ptr,
+                                    .len = inner.buffer.len,
+                                },
+                            };
+                            var msg = std.posix.msghdr_const{
+                                .name = @constCast(&inner.addr.any),
+                                .namelen = inner.addr.getOsSockLen(),
+                                .iov = &iov,
+                                .iovlen = 1,
+                                .control = null,
+                                .controllen = 0,
+                                .flags = 0,
+                            };
+
+                            const rc = std.posix.system.sendmsg(inner.socket, &msg, 0);
+                            if (rc >= 0) break :blk .{ .send = .{ .actual = @intCast(rc) } };
+
+                            const result: SendResult = result: {
+                                const e: PosixError = std.posix.errno(rc);
+                                const err = switch (e) {
+                                    PosixError.AGAIN => SendError.WouldBlock,
+                                    PosixError.ACCES => SendError.AccessDenied,
+                                    PosixError.ALREADY => SendError.OpenInProgress,
+                                    PosixError.BADF => SendError.InvalidFd,
+                                    PosixError.CONNRESET, PosixError.PIPE => SendError.Closed,
+                                    PosixError.DESTADDRREQ => SendError.NoDestinationAddress,
+                                    PosixError.FAULT => SendError.InvalidAddress,
+                                    PosixError.INTR => SendError.Interrupted,
+                                    PosixError.INVAL => SendError.InvalidArguments,
+                                    PosixError.ISCONN => SendError.AlreadyConnected,
+                                    PosixError.MSGSIZE => SendError.InvalidSize,
+                                    PosixError.NOBUFS, PosixError.NOMEM => SendError.OutOfMemory,
+                                    PosixError.NOTCONN => SendError.NotConnected,
+                                    PosixError.OPNOTSUPP => SendError.OperationNotSupported,
+                                    else => SendError.Unexpected,
+                                };
+
+                                break :result .{ .err = err };
+                            };
+
+                            break :blk .{ .send = result };
+                        },
+                        .recvmsg => |inner| {
+                            assert(event.filter == std.posix.system.EVFILT.READ);
+
+                            var iov = [_]std.posix.iovec{
+                                .{
+                                    .base = inner.buffer.ptr,
+                                    .len = inner.buffer.len,
+                                },
+                            };
+                            var msg = std.posix.msghdr{
+                                .name = @ptrCast(&inner.addr.any),
+                                .namelen = @sizeOf(std.net.Address),
+                                .iov = &iov,
+                                .iovlen = 1,
+                                .control = null,
+                                .controllen = 0,
+                                .flags = 0,
+                            };
+
+                            const rc = std.posix.system.recvmsg(inner.socket, &msg, 0);
+
+                            if (rc > 0) break :blk .{ .recv = .{ .actual = @intCast(rc) } };
+                            if (rc == 0) break :blk .{ .recv = .{ .err = RecvError.Closed } };
+
+                            const result: RecvResult = result: {
+                                const e: PosixError = std.posix.errno(rc);
+                                const err = switch (e) {
+                                    PosixError.AGAIN => RecvError.WouldBlock,
+                                    PosixError.BADF => RecvError.InvalidFd,
+                                    PosixError.CONNRESET => RecvError.Closed,
+                                    PosixError.INVAL => RecvError.InvalidArguments,
+                                    PosixError.NOMEM => RecvError.OutOfMemory,
+                                    PosixError.NOTCONN => RecvError.NotConnected,
+                                    PosixError.NOTSOCK => RecvError.NotASocket,
+                                    else => RecvError.Unexpected,
+                                };
+
+                                break :result .{ .err = err };
+                            };
+
+                            break :blk .{ .recv = result };
+                        },
                         .open,
                         .delete,
                         .mkdir,
@@ -488,6 +655,8 @@ pub const AsyncKqueue = struct {
                         .read,
                         .write,
                         .close,
+                        .sendto,
+                        .recvfrom,
                         => unreachable,
                     }
                 };
@@ -513,6 +682,8 @@ pub const AsyncKqueue = struct {
                 .connect,
                 .recv,
                 .send,
+                .sendmsg,
+                .recvmsg,
             }),
             .vtable = .{
                 .queue_job = queue_job,

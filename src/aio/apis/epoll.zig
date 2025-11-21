@@ -98,7 +98,9 @@ pub const AsyncEpoll = struct {
             .connect => |inner| queue_connect(epoll, task, inner.socket, inner.addr, inner.kind),
             .recv => |inner| queue_recv(epoll, task, inner.socket, inner.buffer),
             .send => |inner| queue_send(epoll, task, inner.socket, inner.buffer),
-            .open, .delete, .mkdir, .stat, .read, .write, .close => unreachable,
+            .sendmsg => |inner| queue_sendmsg(epoll, task, inner.socket, inner.addr, inner.buffer),
+            .recvmsg => |inner| queue_recvmsg(epoll, task, inner.socket, inner.addr, inner.buffer),
+            .open, .delete, .mkdir, .stat, .read, .write, .close, .sendto, .recvfrom => unreachable,
         };
     }
 
@@ -258,6 +260,58 @@ pub const AsyncEpoll = struct {
         try self.add_or_mod_fd(socket, &event);
     }
 
+    fn queue_sendmsg(self: *AsyncEpoll, task: usize, socket: std.posix.socket_t, addr: std.net.Address, buffer: []const u8) !void {
+        const index = try self.jobs.borrow_hint(task);
+        errdefer self.jobs.release(index);
+
+        const item = self.jobs.get_ptr(index);
+        item.* = .{
+            .index = index,
+            .type = .{
+                .sendmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = null,
+                },
+            },
+            .task = task,
+        };
+
+        var event: std.os.linux.epoll_event = .{
+            .events = std.os.linux.EPOLL.OUT,
+            .data = .{ .u64 = index },
+        };
+
+        try self.add_or_mod_fd(socket, &event);
+    }
+
+    fn queue_recvmsg(self: *AsyncEpoll, task: usize, socket: std.posix.socket_t, addr: *std.net.Address, buffer: []u8) !void {
+        const index = try self.jobs.borrow_hint(task);
+        errdefer self.jobs.release(index);
+
+        const item = self.jobs.get_ptr(index);
+        item.* = .{
+            .index = index,
+            .type = .{
+                .recvmsg = .{
+                    .socket = socket,
+                    .addr = addr,
+                    .buffer = buffer,
+                    .msghdr = null,
+                },
+            },
+            .task = task,
+        };
+
+        var event: std.os.linux.epoll_event = .{
+            .events = std.os.linux.EPOLL.IN,
+            .data = .{ .u64 = index },
+        };
+
+        try self.add_or_mod_fd(socket, &event);
+    }
+
     fn add_or_mod_fd(self: *AsyncEpoll, fd: std.posix.fd_t, event: *std.os.linux.epoll_event) !void {
         self.add_fd(fd, event) catch |e| {
             if (e == error.FileDescriptorAlreadyPresentInSet) {
@@ -330,7 +384,7 @@ pub const AsyncEpoll = struct {
                             defer epoll.remove_fd(timer_fd) catch unreachable;
                             assert(event.events & std.os.linux.EPOLL.IN != 0);
 
-                            var buffer: [8]u8 = undefined;
+                            var buffer: [16]u8 = undefined;
                             // Should NEVER fail.
                             _ = std.posix.read(timer_fd, buffer[0..]) catch |e| {
                                 log.debug("timer failed: {}", .{e});
@@ -442,6 +496,85 @@ pub const AsyncEpoll = struct {
 
                             break :blk .{ .send = result };
                         },
+                        .sendmsg => |inner| {
+                            assert(event.events & std.os.linux.EPOLL.OUT != 0);
+
+                            const result: SendResult = result: {
+                                var iov = [_]std.posix.iovec_const{
+                                    .{
+                                        .base = inner.buffer.ptr,
+                                        .len = inner.buffer.len,
+                                    },
+                                };
+                                var msg = std.posix.msghdr_const{
+                                    .name = @constCast(&inner.addr.any),
+                                    .namelen = inner.addr.getOsSockLen(),
+                                    .iov = &iov,
+                                    .iovlen = 1,
+                                    .control = null,
+                                    .controllen = 0,
+                                    .flags = 0,
+                                };
+
+                                const length = std.posix.sendmsg(
+                                    inner.socket,
+                                    &msg,
+                                    0,
+                                ) catch |e| {
+                                    const err = switch (e) {
+                                        std.posix.SendMsgError.WouldBlock => {
+                                            job_complete = false;
+                                            continue;
+                                        },
+                                        std.posix.SendMsgError.AccessDenied => SendError.AccessDenied,
+                                        std.posix.SendMsgError.SystemResources => SendError.OutOfMemory,
+                                        std.posix.SendMsgError.ConnectionResetByPeer,
+                                        std.posix.SendMsgError.BrokenPipe,
+                                        => SendError.Closed,
+                                        std.posix.SendMsgError.FastOpenAlreadyInProgress => SendError.OpenInProgress,
+                                        else => SendError.Unexpected,
+                                    };
+
+                                    break :result .{ .err = err };
+                                };
+
+                                break :result .{ .actual = length };
+                            };
+
+                            break :blk .{ .send = result };
+                        },
+                        .recvmsg => |inner| {
+                            assert(event.events & std.os.linux.EPOLL.IN != 0);
+
+                            const result: RecvResult = result: {
+                                var addr_len: u32 = 28;
+                                const length = std.posix.recvfrom(
+                                    inner.socket,
+                                    inner.buffer,
+                                    0x0040,
+                                    &inner.addr.any,
+                                    &addr_len,
+                                ) catch |e| {
+                                    const err = switch (e) {
+                                        std.posix.RecvFromError.WouldBlock => {
+                                            job_complete = false;
+                                            continue;
+                                        },
+                                        std.posix.RecvFromError.SystemResources => RecvError.OutOfMemory,
+                                        std.posix.RecvFromError.SocketNotConnected => RecvError.NotConnected,
+                                        std.posix.RecvFromError.ConnectionRefused => RecvError.ConnectionRefused,
+                                        else => RecvError.Unexpected,
+                                    };
+
+                                    break :result .{ .err = err };
+                                };
+
+                                if (length == 0) break :result .{ .err = RecvError.Closed };
+                                break :result .{ .actual = length };
+                            };
+
+                            break :blk .{ .recv = result };
+                        },
                         .open,
                         .delete,
                         .mkdir,
@@ -449,6 +582,8 @@ pub const AsyncEpoll = struct {
                         .read,
                         .write,
                         .close,
+                        .sendto,
+                        .recvfrom,
                         => unreachable,
                     }
                 };
@@ -473,6 +608,8 @@ pub const AsyncEpoll = struct {
                 .connect,
                 .recv,
                 .send,
+                .sendmsg,
+                .recvmsg,
             }),
             .vtable = .{
                 .queue_job = queue_job,

@@ -114,6 +114,8 @@ const AsyncOp = enum(u16) {
     send = 1 << 11,
     sendto = 1 << 12,
     recvfrom = 1 << 13,
+    sendmsg = 1 << 14,
+    recvmsg = 1 << 15,
 };
 
 pub const AsyncFeatures = struct {
@@ -195,6 +197,16 @@ pub const AsyncSubmission = union(AsyncOp) {
         buffer: []const u8,
     },
     recvfrom: struct {
+        socket: std.posix.socket_t,
+        addr: *std.net.Address,
+        buffer: []u8,
+    },
+    sendmsg: struct {
+        socket: std.posix.socket_t,
+        addr: std.net.Address,
+        buffer: []const u8,
+    },
+    recvmsg: struct {
         socket: std.posix.socket_t,
         addr: *std.net.Address,
         buffer: []u8,
