@@ -95,6 +95,11 @@ pub const AsyncKqueue = struct {
         kqueue.inner_deinit(allocator);
     }
 
+    fn destroy(runner: *anyopaque, allocator: std.mem.Allocator) void {
+        const kqueue: *AsyncKqueue = @ptrCast(@alignCast(runner));
+        allocator.destroy(kqueue);
+    }
+
     pub fn queue_job(runner: *anyopaque, task: usize, job: AsyncSubmission) Errors.QueueJob!void {
         const kqueue: *AsyncKqueue = @ptrCast(@alignCast(runner));
 
@@ -505,6 +510,7 @@ pub const AsyncKqueue = struct {
             .vtable = .{
                 .queue_job = queue_job,
                 .deinit = deinit,
+                .destroy = destroy,
                 .wake = wake,
                 .submit = submit,
                 .reap = reap,

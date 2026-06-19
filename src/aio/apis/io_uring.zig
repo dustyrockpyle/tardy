@@ -235,6 +235,11 @@ pub const AsyncIoUring = struct {
         uring.inner_deinit(allocator);
     }
 
+    fn destroy(runner: *anyopaque, allocator: mem.Allocator) void {
+        const uring: *AsyncIoUring = @ptrCast(@alignCast(runner));
+        allocator.destroy(uring);
+    }
+
     fn queue_job(
         runner: *anyopaque,
         task: usize,
@@ -946,6 +951,7 @@ pub const AsyncIoUring = struct {
             .vtable = .{
                 .queue_job = queue_job,
                 .deinit = deinit,
+                .destroy = destroy,
                 .wake = wake,
                 .submit = submit,
                 .reap = reap,

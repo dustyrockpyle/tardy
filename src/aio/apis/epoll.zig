@@ -100,6 +100,11 @@ pub const AsyncEpoll = struct {
         epoll.inner_deinit(allocator);
     }
 
+    fn destroy(runner: *anyopaque, allocator: mem.Allocator) void {
+        const epoll: *AsyncEpoll = @ptrCast(@alignCast(runner));
+        allocator.destroy(epoll);
+    }
+
     pub fn queue_job(runner: *anyopaque, task: usize, job: AsyncSubmission) Errors.QueueJob!void {
         const epoll: *AsyncEpoll = @ptrCast(@alignCast(runner));
 
@@ -474,6 +479,7 @@ pub const AsyncEpoll = struct {
             .vtable = .{
                 .queue_job = queue_job,
                 .deinit = deinit,
+                .destroy = destroy,
                 .wake = wake,
                 .submit = submit,
                 .reap = reap,

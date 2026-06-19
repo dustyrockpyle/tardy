@@ -199,6 +199,11 @@ pub const Async = struct {
     const VTable = struct {
         queue_job: *const fn (*anyopaque, usize, AsyncSubmission) QueueJobError!void,
         deinit: *const fn (*anyopaque, mem.Allocator) void,
+        /// Frees the backing allocation of the concrete backend struct itself.
+        /// `deinit` tears down the backend's internals; `destroy` releases the
+        /// struct heap allocation. Kept separate because the Runtime owns the
+        /// former while Tardy owns the latter.
+        destroy: *const fn (*anyopaque, mem.Allocator) void,
         wake: *const fn (*anyopaque) anyerror!void,
         reap: *const fn (*anyopaque, []Completion, bool) anyerror![]Completion,
         submit: *const fn (*anyopaque) anyerror!void,

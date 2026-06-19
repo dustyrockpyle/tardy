@@ -172,6 +172,11 @@ pub const AsyncPoll = struct {
         poll.inner_deinit(allocator);
     }
 
+    fn destroy(runner: *anyopaque, allocator: mem.Allocator) void {
+        const poll: *AsyncPoll = @ptrCast(@alignCast(runner));
+        allocator.destroy(poll);
+    }
+
     pub fn queue_job(runner: *anyopaque, task: usize, job: AsyncSubmission) Errors.QueueJob!void {
         const poll: *AsyncPoll = @ptrCast(@alignCast(runner));
 
@@ -497,6 +502,7 @@ pub const AsyncPoll = struct {
             .vtable = .{
                 .queue_job = queue_job,
                 .deinit = deinit,
+                .destroy = destroy,
                 .wake = wake,
                 .submit = submit,
                 .reap = reap,

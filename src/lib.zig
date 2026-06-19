@@ -89,14 +89,26 @@ pub fn Tardy(comptime selected_aio_type: AsyncType) type {
         selected_aio_type;
 
     const AioInnerType = comptime async_to_type(aio_type);
+
+    // io_uring may be unavailable at runtime even when the build target reports a
+    // recent enough kernel (e.g. a kernel built without CONFIG_IO_URING, or a
+    // container seccomp policy that blocks the syscalls). When the selected
+    // backend is io_uring, fall back to epoll if it fails to initialize.
+    const can_fallback = aio_type == .io_uring;
+    const FallbackType = if (can_fallback) async_to_type(.epoll) else void;
+
     return struct {
         const Self = @This();
-        aios: std.ArrayList(*AioInnerType),
+        aios: std.ArrayList(AsyncIO),
         // TODO: maybe make this an arena
         allocator: std.mem.Allocator,
         io: std.Io,
         mutex: std.Io.Mutex = .init,
         options: TardyOptions,
+        /// Once the root runtime falls back to the secondary backend, every other
+        /// runtime must use it too — io_uring child rings attach to the parent's
+        /// work queue, so the backends cannot be mixed. Guarded by `mutex`.
+        use_fallback: bool = false,
 
         pub fn init(allocator: std.mem.Allocator, io: std.Io, options: TardyOptions) !Self {
             log.info("aio backend: {t}", .{aio_type});
@@ -110,8 +122,36 @@ pub fn Tardy(comptime selected_aio_type: AsyncType) type {
         }
 
         pub fn deinit(self: *Self) void {
-            for (self.aios.items) |aio| self.allocator.destroy(aio);
+            for (self.aios.items) |aio| aio.vtable.destroy(aio.runner, self.allocator);
             self.aios.deinit(self.allocator);
+        }
+
+        /// Allocates and initializes a concrete backend of type `T`, returning it
+        /// type-erased as an `AsyncIO`. On init failure the allocation is freed.
+        fn make_aio(self: *Self, comptime T: type, options: AsyncOptions) !AsyncIO {
+            const io_inner = try self.allocator.create(T);
+            errdefer self.allocator.destroy(io_inner);
+
+            io_inner.* = try T.init(self.allocator, options);
+            return io_inner.to_async();
+        }
+
+        /// Initializes the backend for a runtime, applying the io_uring -> epoll
+        /// fallback when enabled. Only the root runtime (no parent) is allowed to
+        /// decide on a fallback; worker runtimes follow whatever it chose.
+        fn acquire_aio(self: *Self, options: AsyncOptions) !AsyncIO {
+            if (comptime can_fallback) {
+                if (self.use_fallback) return self.make_aio(FallbackType, options);
+
+                return self.make_aio(AioInnerType, options) catch |e| {
+                    if (options.parent_async != null) return e;
+                    log.warn("io_uring backend unavailable (error={t}), falling back to epoll", .{e});
+                    self.use_fallback = true;
+                    return self.make_aio(FallbackType, options);
+                };
+            } else {
+                return self.make_aio(AioInnerType, options);
+            }
         }
 
         /// This will spawn a new Runtime.
@@ -120,19 +160,18 @@ pub fn Tardy(comptime selected_aio_type: AsyncType) type {
             defer self.mutex.unlock(self.io);
 
             var aio: AsyncIO = blk: {
-                var io_inner = try self.allocator.create(AioInnerType);
-                errdefer self.allocator.destroy(io_inner);
-
-                io_inner.* = try .init(self.allocator, options);
-                errdefer io_inner.inner_deinit(self.allocator);
-
-                try self.aios.append(self.allocator, io_inner);
-                var aio = io_inner.to_async();
+                var aio = try self.acquire_aio(options);
+                errdefer aio.vtable.destroy(aio.runner, self.allocator);
+                errdefer aio.vtable.deinit(aio.runner, self.allocator);
 
                 const completions = try self.allocator.alloc(Completion, self.options.size_aio_reap_max);
                 errdefer self.allocator.free(completions);
-
                 aio.attach(completions);
+
+                // Append last: once it lives in `aios`, ownership of the struct
+                // allocation transfers to `Tardy.deinit`, so this must be the
+                // final fallible step to avoid a double free on error.
+                try self.aios.append(self.allocator, aio);
                 break :blk aio;
             };
             errdefer aio.deinit(self.allocator, self.io);
